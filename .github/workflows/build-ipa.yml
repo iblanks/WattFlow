@@ -1,0 +1,83 @@
+name: Build WattFlow IPA
+
+on:
+  workflow_dispatch:        # 允许在网页上手动点按钮触发
+  push:
+    branches: [ main ]      # 推送到 main 也触发
+
+jobs:
+  build:
+    runs-on: macos-15       # 用带 Xcode 的 macOS  runner（2026 年可用）
+    timeout-minutes: 45
+    steps:
+      - name: Checkout 代码
+        uses: actions/checkout@v4
+
+      - name: 查看可用 Xcode 版本
+        run: ls /Applications | grep Xcode
+
+      - name: 用 XcodeGen 生成工程
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: 归档（未签名，ad-hoc）
+        run: |
+          xcodebuild archive \
+            -project WattFlow.xcodeproj \
+            -scheme WattFlow \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath $RUNNER_TEMP/WattFlow.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: 导出未签名 IPA
+        run: |
+          mkdir -p $RUNNER_TEMP/export
+          cat > $RUNNER_TEMP/ExportOptions.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>debugging</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath $RUNNER_TEMP/WattFlow.xcarchive \
+            -exportPath $RUNNER_TEMP/export \
+            -exportOptionsPlist $RUNNER_TEMP/ExportOptions.plist \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" || true
+          # 若 exportArchive 因未签名失败，退而用 Payload 手动打包 IPA
+          if [ ! -f "$RUNNER_TEMP/export/WattFlow.ipa" ]; then
+            echo "exportArchive 未产出 IPA，改用手动 Payload 打包"
+            APP_PATH="$RUNNER_TEMP/WattFlow.xcarchive/Products/Applications/WattFlow.app"
+            if [ ! -d "$APP_PATH" ]; then
+              APP_PATH=$(find "$RUNNER_TEMP/WattFlow.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+            fi
+            PAYLOAD="$RUNNER_TEMP/Payload"
+            rm -rf "$PAYLOAD" && mkdir -p "$PAYLOAD"
+            cp -R "$APP_PATH" "$PAYLOAD/"
+            cd "$RUNNER_TEMP"
+            zip -r -y WattFlow.ipa Payload
+            mkdir -p "$RUNNER_TEMP/export"
+            mv WattFlow.ipa "$RUNNER_TEMP/export/WattFlow.ipa"
+          fi
+          echo "IPA 已生成："
+          ls -la "$RUNNER_TEMP/export/"
+
+      - name: 上传 IPA 作为构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: WattFlow-unsigned-ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          if-no-files-found: error
+          retention-days: 7
